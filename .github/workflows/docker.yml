@@ -1,0 +1,200 @@
+name: Test, release e immagine Docker
+
+# La versione la decide `version` in pyproject.toml: a ogni push, se il tag
+# v<version> non esiste ancora, la CI crea tag, immagine e Release.
+#   - main                  → :latest a ogni push; se la versione è nuova anche
+#                             tag + Release + :X.Y.Z (e :X.Y se stabile)
+#   - altri branch          → solo le beta nuove (X.Y.Z-beta.N): tag,
+#                             pre-release e :X.Y.Z-beta.N; altrimenti solo test
+#   - tag vX.Y.Z fatto a mano → immagine (e Release se manca)
+#   - pull request          → solo test
+# Niente viene pubblicato se i test falliscono. I tag esistenti non si spostano
+# mai. Un tag creato qui con il GITHUB_TOKEN non fa ripartire il workflow
+# (regola di GitHub contro i loop): per questo tag, build e Release stanno
+# tutti in questo file.
+on:
+  push:
+    branches: ['**', '!dependabot/**']
+    tags: ['v*.*.*']
+  pull_request:
+  workflow_dispatch:   # Actions → Run workflow, sul branch scelto
+
+# Un run alla volta per ref: su main le build di :latest restano in ordine.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/federore/moodle-mcp
+  UV_VERSION: '0.12.9'
+
+# Azioni pinnate al commit: i tag major (v5, v7, ...) sono mutabili e un
+# takeover dell'action li può ridirigere. Dependabot le tiene aggiornate.
+jobs:
+  test:
+    if: github.event.deleted != true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.10: la versione minima (pyproject); 3.12: quella dell'immagine.
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # pipx è preinstallato sui runner; pip --user è bloccato da PEP 668.
+      - name: Installa uv
+        run: pipx install "uv==$UV_VERSION"
+
+      - name: Test
+        env:
+          UV_PYTHON: ${{ matrix.python }}
+        run: |
+          uv sync --frozen --group dev
+          uv run --frozen pytest -q
+
+  decide:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.decide.outputs.version }}
+      tag: ${{ steps.decide.outputs.tag }}
+      prerelease: ${{ steps.decide.outputs.prerelease }}
+      is_main: ${{ steps.decide.outputs.is_main }}
+      ref_is_tag: ${{ steps.decide.outputs.ref_is_tag }}
+      release: ${{ steps.decide.outputs.release }}
+      build: ${{ steps.decide.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Decidi cosa pubblicare
+        id: decide
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            VERSION="${REF_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          fi
+          TAG_SHA="$(bash .github/scripts/remote-tag-sha.sh "v$VERSION")"
+          export VERSION TAG_SHA
+          bash .github/scripts/release-decision.sh
+
+  # Crea il tag sul commit del push. Il push di un tag nuovo senza --force
+  # fallisce se nel frattempo un altro run l'ha creato: fa da lucchetto.
+  tag:
+    needs: decide
+    if: needs.decide.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # per creare il tag
+    outputs:
+      publish: ${{ steps.tag.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Crea il tag
+        id: tag
+        env:
+          TAG: ${{ needs.decide.outputs.tag }}
+        run: |
+          current="$(bash .github/scripts/remote-tag-sha.sh "$TAG")"
+          if [ -z "$current" ]; then
+            if git push origin "$GITHUB_SHA:refs/tags/$TAG"; then
+              current="$GITHUB_SHA"
+            else
+              current="$(bash .github/scripts/remote-tag-sha.sh "$TAG")"
+            fi
+          fi
+          if [ "$current" = "$GITHUB_SHA" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "$TAG → ${GITHUB_SHA:0:7}"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$TAG è stato creato nel frattempo su ${current:0:7}: niente immagine versionata da questo push."
+          fi
+
+  build:
+    needs: [decide, tag]
+    if: >-
+      !cancelled() && needs.decide.result == 'success' &&
+      needs.tag.result != 'failure' &&
+      needs.decide.outputs.build == 'true' &&
+      (needs.decide.outputs.is_main == 'true' ||
+       needs.decide.outputs.ref_is_tag == 'true' ||
+       needs.tag.outputs.publish == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read   # per checkout
+      packages: write  # per push su GHCR
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}  # automatico, non serve configurarlo
+
+      # Tag dell'immagine:
+      #   - :latest solo da main
+      #   - :X.Y.Z (e :X.Y se non è una beta) solo se questo push pubblica la
+      #     versione
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=latest,enable=${{ needs.decide.outputs.is_main == 'true' }}
+            type=semver,pattern={{version}},value=${{ needs.decide.outputs.tag }},enable=${{ needs.decide.outputs.ref_is_tag == 'true' || needs.tag.outputs.publish == 'true' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.decide.outputs.tag }},enable=${{ needs.decide.outputs.prerelease != 'true' && (needs.decide.outputs.ref_is_tag == 'true' || needs.tag.outputs.publish == 'true') }}
+
+      - name: Build & Push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          push: true
+          platforms: linux/amd64
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  # La Release arriva per ultima, solo se l'immagine è stata pubblicata: se la
+  # build fallisce, rilanciando il run si riparte dal tag già creato.
+  release:
+    needs: [decide, tag, build]
+    if: >-
+      !cancelled() && needs.build.result == 'success' &&
+      (needs.decide.outputs.ref_is_tag == 'true' ||
+       needs.tag.outputs.publish == 'true')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # per creare la Release
+    steps:
+      - name: Crea la Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.decide.outputs.tag }}
+          PRERELEASE: ${{ needs.decide.outputs.prerelease }}
+          IMAGE: ${{ env.IMAGE }}
+          VERSION: ${{ needs.decide.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "La Release $TAG esiste già."
+            exit 0
+          fi
+          args=(--repo "$REPO" --verify-tag --title "$TAG" --generate-notes
+                --notes "Immagine: \`$IMAGE:$VERSION\`")
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+          gh release create "$TAG" "${args[@]}"

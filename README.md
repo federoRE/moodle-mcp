@@ -225,15 +225,16 @@ Cloudflare consiglia di crearla prima della route: senza, l'hostname è pubblico
 
 Segui i commenti in [`deploy/truenas-compose.yml`](deploy/truenas-compose.yml):
 
-1. Via SSH: crea le cartelle sul pool, clona il repository e scrivi il token in
-   `secrets/moodle_token` (proprietario `568:568`, cioè l'utente *apps*, permessi `400`).
+1. Via SSH: crea le cartelle sul pool e scrivi il token in `secrets/moodle_token`
+   (proprietario `568:568`, cioè l'utente *apps*, permessi `400`).
 2. **Apps** → **Discover** → ⋮ → **Install via YAML**: nome `moodle-mcp`, incolla il file,
    sostituisci i valori `<...>` (URL di Moodle, hostname, team domain, AUD, email) e salva.
-   TrueNAS costruisce l'immagine dal clone (`build:` + `pull_policy: build`).
+   L'immagine è `ghcr.io/federore/moodle-mcp:<versione>`, pubblicata dalla CI (vedi
+   [Rilascio](#rilascio)); nel file c'è anche l'alternativa che la costruisce sul NAS da un clone.
 3. Il container gira come utente 568, con filesystem in sola lettura e nessuna capability;
    scrive solo nella cartella `cache`. Il token non è nell'immagine né nei log.
 
-Aggiornare: `git pull` nella cartella del clone, poi riavvia l'app.
+Aggiornare: cambia la versione dell'immagine nella configurazione dell'app (**Edit**) e salva.
 
 ### 3. Route sul tunnel esistente
 
@@ -299,6 +300,25 @@ npx @modelcontextprotocol/inspector   # Transport: Streamable HTTP, URL: http://
 ```
 
 Su Windows (PowerShell): `$env:MOODLE_MCP_TRANSPORT="http"; $env:MOODLE_MCP_CF_ACCESS_DISABLED="true"; uv run moodle-mcp`.
+
+## Rilascio
+
+Il workflow [`.github/workflows/docker.yml`](.github/workflows/docker.yml) esegue i test
+(Python 3.10 e 3.12) a ogni push e pull request e, solo se passano, pubblica l'immagine
+`ghcr.io/federore/moodle-mcp`. La versione è quella di `version` in `pyproject.toml`:
+
+| Push | Cosa pubblica |
+| --- | --- |
+| `main` | `:latest`; se il tag `v<version>` non esiste ancora: tag, Release, `:X.Y.Z` e `:X.Y` |
+| altro branch con versione beta (`X.Y.Z-beta.N`) nuova | tag, pre-release e `:X.Y.Z-beta.N` |
+| altro branch con versione stabile, pull request | solo test |
+| tag `vX.Y.Z` creato a mano | `:X.Y.Z` (e Release, se manca) |
+
+Per rilasciare: alza `version` in `pyproject.toml`, esegui `uv lock` e fai merge su `main`.
+I tag esistenti non vengono mai spostati. L'immagine non contiene credenziali; al primo
+rilascio controlla la visibilità del package su GitHub (profilo → **Packages** →
+`moodle-mcp` → **Package settings**): se è privato, il NAS deve fare `docker login ghcr.io`.
+Dependabot propone ogni settimana gli aggiornamenti di Actions, dipendenze Python e immagine base.
 
 ## Development
 

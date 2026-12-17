@@ -5,8 +5,7 @@
 #
 # Prima di installare (via SSH, come root o admin):
 #   1. Cartelle sul tuo pool (adatta /mnt/tank):
-#        mkdir -p /mnt/tank/apps/moodle-mcp/{src,cache,secrets}
-#        git clone https://github.com/federoRE/moodle-mcp.git /mnt/tank/apps/moodle-mcp/src
+#        mkdir -p /mnt/tank/apps/moodle-mcp/{cache,secrets}
 #   2. Token Moodle in un file leggibile solo dall'utente apps (568). read -rs
 #      lo chiede senza mostrarlo e senza lasciarlo nella history della shell:
 #        read -rs TOKEN && printf '%s' "$TOKEN" > /mnt/tank/apps/moodle-mcp/secrets/moodle_token && unset TOKEN
@@ -15,18 +14,22 @@
 #        chmod 400 /mnt/tank/apps/moodle-mcp/secrets/moodle_token
 #   3. Sostituisci tutti i valori <...> qui sotto, poi incolla il file nell'editor.
 #
-# Aggiornare: cd /mnt/tank/apps/moodle-mcp/src && git pull, poi riavvia l'app
-# (pull_policy: build ricostruisce l'immagine a ogni avvio, usando la cache).
+# Immagine: pubblicata dalla CI su GHCR (README, sezione "Rilascio").
+# Aggiornare: cambia la versione qui sotto (Apps → moodle-mcp → Edit) e salva.
+# Se il package su GHCR è privato, il NAS deve essere autenticato: via SSH,
+# come root, `docker login ghcr.io` con un token GitHub con read:packages.
+#
+# In alternativa, senza GHCR: clona il repo in /mnt/tank/apps/moodle-mcp/src e
+# al posto di `image:` usa
+#     build:
+#       context: /mnt/tank/apps/moodle-mcp/src
+#     image: moodle-mcp:local
+#     pull_policy: build
+# (per aggiornare: git pull nel clone, poi riavvia l'app).
 
 services:
   moodle-mcp:
-    build:
-      context: /mnt/tank/apps/moodle-mcp/src
-    image: moodle-mcp:local
-    pull_policy: build
-    # In alternativa, con un'immagine pubblicata su GHCR (NAS autenticato con
-    # `docker login ghcr.io`), togli build/pull_policy e usa:
-    # image: ghcr.io/federore/moodle-mcp:<versione>
+    image: ghcr.io/federore/moodle-mcp:0.4.0
     restart: unless-stopped
     user: "568:568"
     # Hardening: scrive solo nella cache, niente capability né escalation.

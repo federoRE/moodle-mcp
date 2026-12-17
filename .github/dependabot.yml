@@ -1,0 +1,27 @@
+# Aggiornamenti automatici delle dipendenze: PR settimanali per le GitHub
+# Actions (pinnate a SHA nel workflow), i pacchetti Python (uv.lock) e
+# l'immagine base del Dockerfile. Gli aggiornamenti minori e patch dello stesso
+# ecosistema arrivano raggruppati in una sola PR; le versioni maggiori restano
+# in PR separate, perché possono richiedere modifiche al codice.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        update-types: [minor, patch]
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
