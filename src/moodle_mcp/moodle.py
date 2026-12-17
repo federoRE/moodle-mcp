@@ -1,13 +1,84 @@
+import ipaddress
 from enum import Enum
+from urllib.parse import urljoin, urlsplit
 
 import requests
 from glom import delete
 
 from .logger import logger
+from .security import read_secret, redact
 from .utils import getenv
 
 MOODLE_URL = getenv("MOODLE_URL")
-MOODLE_TOKEN = getenv("MOODLE_TOKEN")
+# From MOODLE_TOKEN or, for Docker secrets, from the file named by MOODLE_TOKEN_FILE.
+# A bad MOODLE_TOKEN_FILE must not crash the import: main() reports it instead.
+try:
+    MOODLE_TOKEN = read_secret("MOODLE_TOKEN")
+    TOKEN_ERROR = None
+except ValueError as exc:
+    MOODLE_TOKEN, TOKEN_ERROR = None, str(exc)
+
+MAX_REDIRECTS = 5
+_REDIRECT_CODES = {301, 302, 303, 307, 308}
+
+
+def _origin(url: str) -> tuple[str, str]:
+    parts = urlsplit(url)
+    return parts.scheme.lower(), parts.netloc.lower()
+
+
+def _is_loopback_host(hostname: str) -> bool:
+    if hostname == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        return False
+
+
+def check_configuration() -> list[str]:
+    """Problems with MOODLE_URL / MOODLE_TOKEN, as human-readable messages."""
+    problems = []
+    if TOKEN_ERROR:
+        problems.append(TOKEN_ERROR)
+    elif not MOODLE_TOKEN:
+        problems.append("MOODLE_TOKEN (or MOODLE_TOKEN_FILE) is not set")
+    if not MOODLE_URL:
+        problems.append("MOODLE_URL is not set")
+        return problems
+    parts = urlsplit(MOODLE_URL)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        problems.append("MOODLE_URL must be an absolute http(s) URL")
+    elif parts.scheme == "http" and not _is_loopback_host(parts.hostname):
+        problems.append("MOODLE_URL must use https: the token is sent in the URL")
+    if parts.query or parts.fragment or parts.username or parts.password:
+        problems.append("MOODLE_URL must not contain a query string, fragment or credentials")
+    return problems
+
+
+def moodle_get(url: str, *, base_url: str | None = None, params: dict | None = None,
+               stream: bool = False, timeout=30) -> requests.Response:
+    """GET that only ever talks to the Moodle site, redirects included.
+
+    Redirects are followed by hand, up to MAX_REDIRECTS, and only while they stay
+    on the same scheme and host as ``base_url`` (default MOODLE_URL). A redirect
+    anywhere else is refused before any request is made, so a token in the
+    query string can never be forwarded to another host.
+    """
+    origin = _origin(base_url or MOODLE_URL or "")
+    for _ in range(MAX_REDIRECTS + 1):
+        if _origin(url) != origin:
+            raise RuntimeError("Refused a redirect away from the Moodle site")
+        response = requests.get(url, params=params, stream=stream, timeout=timeout,
+                                allow_redirects=False)
+        if response.status_code not in _REDIRECT_CODES:
+            return response
+        location = response.headers.get("Location")
+        response.close()
+        if not location:
+            raise RuntimeError(f"Moodle answered HTTP {response.status_code} without a redirect target")
+        url, params = urljoin(url, location), None
+    raise RuntimeError("Too many redirects from Moodle")
 
 
 class MoodleAPIError(Exception):
@@ -110,9 +181,11 @@ def get_moodle_api_data(
 
     try:
         if function == APIFunction.enrol_self_enrol_user:
-            rsp = requests.post(MOODLE_URL, data=request_params, timeout=30)
+            # Never replay a POST (with the token in the body) to a redirect target.
+            rsp = requests.post(MOODLE_URL, data=request_params, timeout=30,
+                                allow_redirects=False)
         else:
-            rsp = requests.get(MOODLE_URL, params=request_params, timeout=30)
+            rsp = moodle_get(MOODLE_URL, params=request_params, timeout=30)
     except requests.RequestException as e:
         # Requests exceptions can contain the URL, token and enrolment key.
         logger.error(f"Network error calling {function.value}: {type(e).__name__}")
@@ -125,7 +198,7 @@ def get_moodle_api_data(
         logger.error(f"Moodle API HTTP error: {rsp.status_code} for {function.value}")
         raise MoodleAPIError(
             "http_error",
-            f"HTTP {rsp.status_code}: {rsp.text[:200]}",
+            redact(f"HTTP {rsp.status_code}: {rsp.text[:200]}"),
             function.value,
         )
 
@@ -135,8 +208,9 @@ def get_moodle_api_data(
     if isinstance(data, dict) and "errorcode" in data:
         error_msg = data.get("message", "Unknown Moodle API error")
         error_code = data.get("errorcode", "unknown")
+        error_msg = redact(str(error_msg))
         logger.error(f"Moodle API error: [{error_code}] {error_msg}")
-        raise MoodleAPIError(error_code, error_msg, function.value)
+        raise MoodleAPIError(str(error_code), error_msg, function.value)
 
     if use_original_data:
         return data

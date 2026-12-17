@@ -1,0 +1,97 @@
+# =============================================================================
+#  EXAMPLE FILE: copy it, replace every <placeholder>, then paste the result
+#  into TrueNAS. It does not work as is.
+# =============================================================================
+#
+# moodle-mcp as a TrueNAS custom app (Docker Compose), serving a remote MCP
+# connector for claude.ai at https://<your-subdomain>/mcp behind Cloudflare
+# Tunnel + Access. Full setup guide: README.md, section "Connettore remoto".
+#
+# Placeholders to replace
+#   <pool-path>        where the app keeps its data, e.g. /mnt/tank/apps/moodle-mcp
+#   <your-moodle>      your Moodle host, e.g. moodle.example.edu
+#   <your-subdomain>   public hostname routed by the tunnel, e.g. moodle-mcp.example.com
+#   <team>             your Cloudflare Zero Trust team name
+#   <aud-tag>          Application Audience (AUD) tag of the Access application
+#   <your-email>       the only identity allowed to use the server
+#
+# Before installing (TrueNAS shell or SSH, as root/admin)
+#   1. Create the data folders:
+#        mkdir -p <pool-path>/cache <pool-path>/secrets
+#   2. Store the Moodle token in a file only the "apps" user (568) can read.
+#      `read -rs` asks for it without echoing it or saving it in shell history:
+#        read -rs TOKEN && printf '%s' "$TOKEN" > <pool-path>/secrets/moodle_token && unset TOKEN
+#        chown -R 568:568 <pool-path>/cache <pool-path>/secrets
+#        chmod 700 <pool-path>/secrets
+#        chmod 400 <pool-path>/secrets/moodle_token
+#
+# Installing
+#   Apps → Discover → ⋮ → Install via YAML → name "moodle-mcp" → paste → Save.
+#
+# Updating
+#   Apps → moodle-mcp → Edit → change the image version → Save.
+#   Releases: https://github.com/federoRE/moodle-mcp/releases
+#
+# Image
+#   Published by CI to GHCR (README, section "Rilascio"). If the package is
+#   private, log the NAS in once (as root): docker login ghcr.io, with a GitHub
+#   token that has the read:packages scope.
+#   Alternative without GHCR: clone the repository into <pool-path>/src and
+#   replace the `image:` line with
+#       build:
+#         context: <pool-path>/src
+#       image: moodle-mcp:local
+#       pull_policy: build
+#   (to update: git pull in the clone, then restart the app).
+
+services:
+  moodle-mcp:
+    image: ghcr.io/federore/moodle-mcp:0.4.0
+    restart: unless-stopped
+
+    # Run as TrueNAS's "apps" user, read-only filesystem, no capabilities,
+    # no privilege escalation: the only writable path is the cache volume.
+    user: "568:568"
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+
+    ports:
+      # NAS port that cloudflared connects to: in the tunnel route, set the
+      # service URL to http://<NAS-IP>:8765.
+      - "8765:8000"
+
+    environment:
+      TZ: Europe/Rome
+
+      # --- Moodle -----------------------------------------------------------
+      MOODLE_URL: https://<your-moodle>/webservice/rest/server.php
+      # The token is read from the mounted file below, never from this YAML.
+      MOODLE_TOKEN_FILE: /run/secrets/moodle_token
+
+      # --- HTTP -------------------------------------------------------------
+      # Host header accepted on /mcp (DNS rebinding protection).
+      MOODLE_MCP_ALLOWED_HOSTS: <your-subdomain>
+
+      # --- Cloudflare Access (recommended) -----------------------------------
+      # Every request must carry a valid Access JWT for this application.
+      MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN: <team>.cloudflareaccess.com
+      MOODLE_MCP_CF_ACCESS_AUD: <aud-tag>
+      MOODLE_MCP_CF_ACCESS_ALLOWED_EMAILS: <your-email>
+      # To rely on the tunnel alone, remove the three lines above and uncomment
+      # the next one. Not recommended: anyone who can reach port 8765 on your
+      # LAN could then use the server with your Moodle token.
+      # MOODLE_MCP_CF_ACCESS_DISABLED: "true"
+
+      # --- Cache --------------------------------------------------------------
+      # Size limit of the downloaded-files cache, in MB.
+      MOODLE_MCP_CACHE_MAX_MB: "1024"
+
+    volumes:
+      - <pool-path>/cache:/data/cache
+      - <pool-path>/secrets/moodle_token:/run/secrets/moodle_token:ro

@@ -12,7 +12,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import requests
 from typing_extensions import TypedDict
 
-from .moodle import APIFunction, MOODLE_TOKEN, MOODLE_URL, get_moodle_api_data
+from .moodle import APIFunction, MOODLE_TOKEN, MOODLE_URL, get_moodle_api_data, moodle_get
 from .utils import getenv
 
 DOWNLOAD_DIR_ENV = "MOODLE_MCP_DOWNLOAD_DIR"
@@ -94,17 +94,23 @@ def _safe_filename(filename: str) -> str:
     return name
 
 
-def download_course_file(courseid: int, moduleid: int, filename: str | None = None,
-                         output_dir: str | None = None,
-                         filepath: str | None = None) -> DownloadResult:
-    """Resolve a file from the course API, authenticate, and save it atomically."""
+def resolve_file(courseid: int, moduleid: int, filename: str | None = None,
+                 filepath: str | None = None) -> tuple[CourseFile, str]:
+    """Return the metadata and token-free URL of exactly one course file."""
     matches = [(meta, url) for meta, url in _files(courseid)
                if meta["moduleid"] == moduleid
                and (filename is None or meta["filename"] == filename)
                and (filepath is None or meta["filepath"] == filepath)]
     if len(matches) != 1:
         raise ValueError("File not found or ambiguous; use list_course_files and specify filename/filepath")
-    metadata, fileurl = matches[0]
+    return matches[0]
+
+
+def download_course_file(courseid: int, moduleid: int, filename: str | None = None,
+                         output_dir: str | None = None,
+                         filepath: str | None = None) -> DownloadResult:
+    """Resolve a file from the course API, authenticate, and save it atomically."""
+    metadata, fileurl = resolve_file(courseid, moduleid, filename, filepath)
     directory = (Path(output_dir).expanduser() if output_dir
                  else _default_download_dir(courseid)).resolve()
     return _download_file(metadata, fileurl, directory / _safe_filename(metadata["filename"]))
@@ -125,20 +131,35 @@ def _move_without_overwrite(source: Path, destination: Path) -> None:
         os.replace(source, destination)
 
 
-def _download_file(metadata: CourseFile, fileurl: str, destination: Path) -> DownloadResult:
+MAX_DOWNLOAD_BYTES = 250 * 1024 * 1024
+
+
+class FetchedFile(TypedDict):
+    temporary: Path
+    size: int
+    sha256: str
+    content_type: str
+
+
+def fetch_to_temporary(metadata: CourseFile, fileurl: str, directory: Path,
+                       suffix: str = "") -> FetchedFile:
+    """Download a course file into a new temporary file inside ``directory``.
+
+    The caller owns the returned temporary file and must move or delete it.
+    The token is only sent to this Moodle site's pluginfile.php endpoint, and
+    redirects are never followed, so it cannot leak to login pages or other hosts.
+    On any failure nothing is left behind and no message contains the token.
+    """
     url = _authenticated_url(fileurl)
-    directory = destination.parent
     directory.mkdir(parents=True, exist_ok=True)
-    if destination.exists():
-        raise FileExistsError(f"File already exists: {destination}")
-    # Never forward a Moodle token through redirects to login pages or other sites.
     temporary = None
     try:
-        with requests.get(url, stream=True, timeout=(15, 120), allow_redirects=False) as response:
+        # Same-site redirects only: the token never reaches another host.
+        with moodle_get(url, base_url=MOODLE_URL, stream=True, timeout=(15, 120)) as response:
             if response.status_code != 200:
                 raise RuntimeError(f"Moodle download returned HTTP {response.status_code}")
             content_type = response.headers.get("Content-Type", "").split(";", 1)[0].lower()
-            if content_type == "text/html" and destination.suffix.lower() not in {".html", ".htm"}:
+            if content_type == "text/html" and suffix.lower() not in {".html", ".htm"}:
                 raise RuntimeError("Moodle returned an HTML page instead of the requested file")
             digest = hashlib.sha256()
             size = 0
@@ -148,31 +169,46 @@ def _download_file(metadata: CourseFile, fileurl: str, destination: Path) -> Dow
                     if not chunk:
                         continue
                     size += len(chunk)
-                    if size > 250 * 1024 * 1024:
+                    if size > MAX_DOWNLOAD_BYTES:
                         raise RuntimeError("File exceeds the 250 MiB download limit")
                     handle.write(chunk)
                     digest.update(chunk)
-            if content_type in {"application/json", "text/json"}:
-                try:
-                    payload = json.loads(temporary.read_bytes())
-                except (ValueError, UnicodeError):
-                    payload = None
-                if isinstance(payload, dict) and ("errorcode" in payload or "exception" in payload):
-                    raise RuntimeError("Moodle rejected the file download; check file access and service download permission")
-            if not size:
-                raise RuntimeError("Moodle returned an empty file")
-            if metadata["filesize"] and size != metadata["filesize"]:
-                raise RuntimeError("Downloaded size does not match Moodle file metadata")
-            _move_without_overwrite(temporary, destination)
-            return {"path": str(destination), "filename": metadata["filename"],
-                    "bytes_written": size, "sha256": digest.hexdigest(),
-                    "mimetype": content_type}
+        if content_type in {"application/json", "text/json"}:
+            try:
+                payload = json.loads(temporary.read_bytes())
+            except (ValueError, UnicodeError):
+                payload = None
+            if isinstance(payload, dict) and ("errorcode" in payload or "exception" in payload):
+                raise RuntimeError("Moodle rejected the file download; check file access and service download permission")
+        if not size:
+            raise RuntimeError("Moodle returned an empty file")
+        if metadata["filesize"] and size != metadata["filesize"]:
+            raise RuntimeError("Downloaded size does not match Moodle file metadata")
+        result = {"temporary": temporary, "size": size, "sha256": digest.hexdigest(),
+                  "content_type": content_type}
+        temporary = None  # Ownership passes to the caller.
+        return result
     except requests.RequestException:
         # Request exceptions may contain token-bearing URLs.
         raise RuntimeError("Moodle file download failed due to a network error") from None
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+
+
+def _download_file(metadata: CourseFile, fileurl: str, destination: Path) -> DownloadResult:
+    _authenticated_url(fileurl)  # Validate the source before touching the disk.
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileExistsError(f"File already exists: {destination}")
+    fetched = fetch_to_temporary(metadata, fileurl, destination.parent, destination.suffix)
+    try:
+        _move_without_overwrite(fetched["temporary"], destination)
+    finally:
+        fetched["temporary"].unlink(missing_ok=True)
+    return {"path": str(destination), "filename": metadata["filename"],
+            "bytes_written": fetched["size"], "sha256": fetched["sha256"],
+            "mimetype": fetched["content_type"]}
 
 
 class BulkFileResult(TypedDict):

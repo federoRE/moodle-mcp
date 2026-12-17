@@ -11,3 +11,9 @@ wheels/
 
 output/
 .env
+.env.*
+!.env.example
+
+# Secrets and local data
+secrets/
+*.token

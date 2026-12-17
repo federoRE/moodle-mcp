@@ -1,13 +1,18 @@
 [project]
 name = "moodle-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "A Model Context Protocol (MCP) server implementation that provides capabilities to interact with Moodle LMS."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "glom>=24.11.0",
     "mcp[cli]>=2.3.0,<3",
+    "pillow>=10",
+    "pyjwt[crypto]>=2.10",
+    "pypdfium2>=4.30",
+    "python-docx>=1.1",
     "python-dotenv>=1.1.0",
+    "python-pptx>=1.0",
     "requests>=2.32.3",
 ]
 
