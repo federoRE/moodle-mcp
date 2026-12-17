@@ -5,7 +5,7 @@
 #
 # moodle-mcp as a TrueNAS custom app (Docker Compose), serving a remote MCP
 # connector for claude.ai at https://<your-subdomain>/mcp behind Cloudflare
-# Tunnel + Access. Full setup guide: README.md, section "Connettore remoto".
+# Tunnel + Access. Full setup guide: README.md, section "Remote connector (claude.ai)".
 #
 # Placeholders to replace
 #   <pool-path>        where the app keeps its data, e.g. /mnt/tank/apps/moodle-mcp
@@ -33,7 +33,7 @@
 #   Releases: https://github.com/federoRE/moodle-mcp/releases
 #
 # Image
-#   Published by CI to GHCR (README, section "Rilascio"). If the package is
+#   Published by CI to GHCR (README, section "Releases"). If the package is
 #   private, log the NAS in once (as root): docker login ghcr.io, with a GitHub
 #   token that has the read:packages scope.
 #   Alternative without GHCR: clone the repository into <pool-path>/src and

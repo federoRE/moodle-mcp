@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
-# Decide cosa pubblica un push (v. README, sezione "Rilascio").
+# Decide what a push publishes (see README, section "Releases").
 #
-# Ingresso (variabili d'ambiente):
+# Input (environment variables):
 #   REF_TYPE        branch | tag
-#   REF_NAME        nome del branch o del tag
-#   DEFAULT_BRANCH  di solito main
-#   SHA             commit del push
-#   VERSION         versione da pubblicare (da pyproject.toml, o dal tag)
-#   TAG_SHA         commit del tag v$VERSION sul remoto; vuoto se non esiste
+#   REF_NAME        branch or tag name
+#   DEFAULT_BRANCH  usually main
+#   SHA             pushed commit
+#   VERSION         version to publish (from pyproject.toml, or from the tag)
+#   TAG_SHA         commit of tag v$VERSION on the remote; empty if it does not exist
 #
-# Uscita: righe chiave=valore in $GITHUB_OUTPUT (stdout se non è impostata);
-# i messaggi per il log vanno su stdout.
-#   release  il job `tag` deve creare (o ritrovare) v$VERSION su questo commit
-#   build    serve un job di build (per :latest e/o per l'immagine versionata)
+# Output: key=value lines in $GITHUB_OUTPUT (stdout if unset); log messages go
+# to stdout.
+#   release  the `tag` job must create (or find) v$VERSION on this commit
+#   build    a build job is needed (for :latest and/or the versioned image)
 set -euo pipefail
 
 : "${REF_TYPE:?}" "${REF_NAME:?}" "${DEFAULT_BRANCH:?}" "${SHA:?}" "${VERSION:?}"
@@ -21,7 +21,7 @@ out="${GITHUB_OUTPUT:-/dev/stdout}"
 
 semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 if [[ ! "$VERSION" =~ $semver ]]; then
-  echo "::error::Versione non valida: '$VERSION' (atteso X.Y.Z oppure X.Y.Z-beta.N)"
+  echo "::error::Invalid version: '$VERSION' (expected X.Y.Z or X.Y.Z-beta.N)"
   exit 1
 fi
 
@@ -32,17 +32,17 @@ ref_is_tag=false; [[ "$REF_TYPE" == tag ]] && ref_is_tag=true
 
 release=false
 if $ref_is_tag; then
-  echo "Tag $tag creato a mano: immagine e Release per $tag."
+  echo "Tag $tag created manually: image and Release for $tag."
 elif ! $is_main && ! $prerelease; then
-  echo "::notice::$VERSION è una versione stabile: si tagga solo da $DEFAULT_BRANCH. Su questo branch usa una beta (X.Y.Z-beta.N)."
+  echo "::notice::$VERSION is a stable version: it is tagged only from $DEFAULT_BRANCH. Use a beta (X.Y.Z-beta.N) on this branch."
 elif [[ -z "$TAG_SHA" ]]; then
   release=true
-  echo "$tag non esiste ancora: lo creo su ${SHA:0:7}."
+  echo "$tag does not exist yet: creating it on ${SHA:0:7}."
 elif [[ "$TAG_SHA" == "$SHA" ]]; then
   release=true
-  echo "$tag punta già a questo commit: ricostruisco l'immagine e completo la Release se manca."
+  echo "$tag already points to this commit: rebuilding the image and completing the Release if missing."
 else
-  echo "::notice::$tag esiste già su ${TAG_SHA:0:7}: questo push non pubblica l'immagine versionata."
+  echo "::notice::$tag already exists on ${TAG_SHA:0:7}: this push publishes no versioned image."
 fi
 
 build=false

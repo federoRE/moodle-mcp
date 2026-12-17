@@ -1,25 +1,24 @@
-name: Test, release e immagine Docker
+name: Test, release and Docker image
 
-# La versione la decide `version` in pyproject.toml: a ogni push, se il tag
-# v<version> non esiste ancora, la CI crea tag, immagine e Release.
-#   - main                  → :latest a ogni push; se la versione è nuova anche
-#                             tag + Release + :X.Y.Z (e :X.Y se stabile)
-#   - altri branch          → solo le beta nuove (X.Y.Z-beta.N): tag,
-#                             pre-release e :X.Y.Z-beta.N; altrimenti solo test
-#   - tag vX.Y.Z fatto a mano → immagine (e Release se manca)
-#   - pull request          → solo test
-# Niente viene pubblicato se i test falliscono. I tag esistenti non si spostano
-# mai. Un tag creato qui con il GITHUB_TOKEN non fa ripartire il workflow
-# (regola di GitHub contro i loop): per questo tag, build e Release stanno
-# tutti in questo file.
+# The version comes from `version` in pyproject.toml: on every push, if tag
+# v<version> does not exist yet, CI creates the tag, the image and the Release.
+#   - main                → :latest on every push; for a new version also
+#                           tag + Release + :X.Y.Z (and :X.Y if stable)
+#   - other branches      → only new betas (X.Y.Z-beta.N): tag, pre-release
+#                           and :X.Y.Z-beta.N; otherwise tests only
+#   - manual tag vX.Y.Z   → image (and Release if missing)
+#   - pull requests       → tests only
+# Nothing is published if the tests fail. Existing tags are never moved. A tag
+# created here with GITHUB_TOKEN does not trigger another workflow run (GitHub's
+# rule against loops), so tagging, building and releasing all live in this file.
 on:
   push:
     branches: ['**', '!dependabot/**']
     tags: ['v*.*.*']
   pull_request:
-  workflow_dispatch:   # Actions → Run workflow, sul branch scelto
+  workflow_dispatch:   # Actions → Run workflow, on the chosen branch
 
-# Un run alla volta per ref: su main le build di :latest restano in ordine.
+# One run at a time per ref, so :latest builds on main stay in order.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
@@ -28,8 +27,8 @@ env:
   IMAGE: ghcr.io/federore/moodle-mcp
   UV_VERSION: '0.12.9'
 
-# Azioni pinnate al commit: i tag major (v5, v7, ...) sono mutabili e un
-# takeover dell'action li può ridirigere. Dependabot le tiene aggiornate.
+# Actions are pinned to commit SHAs: major tags (v5, v7, ...) are mutable and a
+# compromised action could repoint them. Dependabot keeps the pins up to date.
 jobs:
   test:
     if: github.event.deleted != true
@@ -39,13 +38,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.10: la versione minima (pyproject); 3.12: quella dell'immagine.
+        # 3.10: the minimum supported version (pyproject); 3.12: the image's.
         python: ['3.10', '3.12']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # pipx è preinstallato sui runner; pip --user è bloccato da PEP 668.
-      - name: Installa uv
+      # pipx is preinstalled on the runners; pip --user is blocked by PEP 668.
+      - name: Install uv
         run: pipx install "uv==$UV_VERSION"
 
       - name: Test
@@ -72,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Decidi cosa pubblicare
+      - name: Decide what to publish
         id: decide
         env:
           REF_TYPE: ${{ github.ref_type }}
@@ -89,20 +88,20 @@ jobs:
           export VERSION TAG_SHA
           bash .github/scripts/release-decision.sh
 
-  # Crea il tag sul commit del push. Il push di un tag nuovo senza --force
-  # fallisce se nel frattempo un altro run l'ha creato: fa da lucchetto.
+  # Create the tag on the pushed commit. Pushing a new tag without --force fails
+  # if another run created it in the meantime, so the push acts as a lock.
   tag:
     needs: decide
     if: needs.decide.outputs.release == 'true'
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # per creare il tag
+      contents: write   # to create the tag
     outputs:
       publish: ${{ steps.tag.outputs.publish }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Crea il tag
+      - name: Create the tag
         id: tag
         env:
           TAG: ${{ needs.decide.outputs.tag }}
@@ -120,7 +119,7 @@ jobs:
             echo "$TAG → ${GITHUB_SHA:0:7}"
           else
             echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::$TAG è stato creato nel frattempo su ${current:0:7}: niente immagine versionata da questo push."
+            echo "::notice::$TAG was created meanwhile on ${current:0:7}: this push publishes no versioned image."
           fi
 
   build:
@@ -134,8 +133,8 @@ jobs:
        needs.tag.outputs.publish == 'true')
     runs-on: ubuntu-latest
     permissions:
-      contents: read   # per checkout
-      packages: write  # per push su GHCR
+      contents: read   # for checkout
+      packages: write  # to push to GHCR
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -144,12 +143,12 @@ jobs:
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}  # automatico, non serve configurarlo
+          password: ${{ secrets.GITHUB_TOKEN }}  # provided automatically, nothing to configure
 
-      # Tag dell'immagine:
-      #   - :latest solo da main
-      #   - :X.Y.Z (e :X.Y se non è una beta) solo se questo push pubblica la
-      #     versione
+      # Image tags:
+      #   - :latest only from main
+      #   - :X.Y.Z (and :X.Y unless it is a beta) only when this push publishes
+      #     the version
       - name: Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -169,8 +168,8 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
-  # La Release arriva per ultima, solo se l'immagine è stata pubblicata: se la
-  # build fallisce, rilanciando il run si riparte dal tag già creato.
+  # The Release comes last, only once the image is published: if the build
+  # fails, re-running the workflow resumes from the tag already created.
   release:
     needs: [decide, tag, build]
     if: >-
@@ -179,9 +178,9 @@ jobs:
        needs.tag.outputs.publish == 'true')
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # per creare la Release
+      contents: write   # to create the Release
     steps:
-      - name: Crea la Release
+      - name: Create the Release
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -191,10 +190,10 @@ jobs:
           VERSION: ${{ needs.decide.outputs.version }}
         run: |
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "La Release $TAG esiste già."
+            echo "Release $TAG already exists."
             exit 0
           fi
           args=(--repo "$REPO" --verify-tag --title "$TAG" --generate-notes
-                --notes "Immagine: \`$IMAGE:$VERSION\`")
+                --notes "Image: \`$IMAGE:$VERSION\`")
           if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
           gh release create "$TAG" "${args[@]}"
