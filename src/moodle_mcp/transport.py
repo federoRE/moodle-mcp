@@ -15,6 +15,9 @@ Environment variables (read once at startup):
     Comma-separated ``Origin`` values accepted on ``/mcp``. Defaults to
     ``https://<host>`` for each allowed host. Requests without ``Origin``
     (server-side clients such as claude.ai connectors) are not affected.
+Cloudflare Access verification is configured in ``access.py``
+(``MOODLE_MCP_CF_ACCESS_*``) and is on by default.
+
 ``MOODLE_MCP_STATELESS_HTTP``
     ``true`` (default) serves each request without an ``Mcp-Session-Id``. No
     tool keeps session state, and stateless mode avoids "Session not found"
@@ -28,6 +31,7 @@ from dataclasses import dataclass, field
 
 from mcp.server.transport_security import TransportSecuritySettings
 
+from . import access
 from .utils import getenv
 
 STDIO = "stdio"
@@ -47,6 +51,8 @@ class HttpConfig:
     stateless: bool = True
     allowed_hosts: list[str] = field(default_factory=list)
     allowed_origins: list[str] = field(default_factory=list)
+    # None only when verification is explicitly disabled (MOODLE_MCP_CF_ACCESS_DISABLED).
+    cf_access: access.AccessConfig | None = None
 
     def transport_security(self) -> TransportSecuritySettings:
         return TransportSecuritySettings(
@@ -132,24 +138,35 @@ def resolve_http_config() -> HttpConfig:
         stateless=_bool("MOODLE_MCP_STATELESS_HTTP", True),
         allowed_hosts=allowed_hosts,
         allowed_origins=allowed_origins,
+        cf_access=access.resolve_access_config(),
     )
 
 
-def build_http_app(server, config: HttpConfig):
-    """Return the ASGI app serving ``server`` on ``/mcp`` with host/origin checks."""
-    return server.streamable_http_app(
+def build_http_app(server, config: HttpConfig, verifier: access.AccessVerifier | None = None):
+    """Return the ASGI app serving ``server`` on ``/mcp``.
+
+    Layers, outermost first: Cloudflare Access JWT check (unless disabled), then
+    the SDK's Host/Origin check (DNS rebinding protection), then MCP itself.
+    ``/healthz`` skips the JWT check so the container health probe works.
+    """
+    app = server.streamable_http_app(
         streamable_http_path=MCP_PATH,
         stateless_http=config.stateless,
         transport_security=config.transport_security(),
         host=config.host,
     )
+    if config.cf_access is None:
+        return app
+    verifier = verifier or access.AccessVerifier(config.cf_access)
+    return access.AccessJwtGate(app, verifier, open_paths=frozenset({HEALTH_PATH}))
 
 
 def run_http(server, config: HttpConfig) -> None:
     import uvicorn
 
     app = build_http_app(server, config)
-    # Access logs show method, path and status only: /mcp carries no secrets in
-    # the URL, and request bodies are never logged.
-    uvicorn.run(app, host=config.host, port=config.port, log_level="info",
+    # log_config=None: uvicorn's loggers propagate to the root handler, which
+    # redacts tokens. Access logs show method, path and status only; /mcp
+    # carries no secrets in the URL and request bodies are never logged.
+    uvicorn.run(app, host=config.host, port=config.port, log_level="info", log_config=None,
                 proxy_headers=False, server_header=False)

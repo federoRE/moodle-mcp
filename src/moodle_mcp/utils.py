@@ -24,8 +24,10 @@ def to_json_file(data, filename, folder=None):
     path = os.path.join(folder, filename)
     try:
         os.makedirs(folder, exist_ok=True)
+        from .security import redact_data
+
         with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
+            json.dump(redact_data(data), f, ensure_ascii=False, indent=4)
     except OSError as e:
         logger.warning(f"Could not write debug file {path}: {e}")
 

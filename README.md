@@ -23,8 +23,10 @@ The server exposes the following tools.
 | Tool | Description |
 | --- | --- |
 | `list_course_files` | List downloadable files with module IDs, filenames, paths and sizes |
-| `download_course_file` | Download one course file to a local directory; returns path, size and SHA-256 |
-| `download_course_files` | Download all files of a course in one call; resumable, skips verified unchanged files |
+| `read_course_file` | Read the text of a PDF, PPTX, DOCX, plain text or source file, paginated (max 100,000 characters per call) |
+| `view_course_page` | Show one page of a course PDF as an image, for formulas, diagrams and scans |
+| `download_course_file` | Download one course file to a local directory; returns path, size and SHA-256 (stdio only) |
+| `download_course_files` | Download all files of a course in one call; resumable, skips verified unchanged files (stdio only) |
 
 ### Course catalogue & enrolment
 
@@ -33,7 +35,10 @@ The server exposes the following tools.
 | `search_courses` | Search the visible course catalogue, including courses you are not enrolled in |
 | `get_course_enrolment_methods` | List a course's enrolment methods, availability and instance IDs |
 | `get_self_enrolment_info` | Check a self-enrolment instance and whether it requires a key |
-| `self_enrol_course` | Enrol the current user in a course, with an optional enrolment key |
+| `self_enrol_course` | Enrol the current user in a course, with an optional enrolment key (stdio only) |
+
+Tools marked *stdio only* are hidden when the server runs over HTTP as a remote
+connector: they write to the server's disk or change your enrolments.
 
 ### Assignments & deadlines
 
@@ -111,9 +116,24 @@ Restart Claude after changing the config or updating the server, so it picks up 
 | Variable | Required | Description |
 | --- | --- | --- |
 | `MOODLE_URL` | yes | Your Moodle REST endpoint, `https://{your-moodle-url}/webservice/rest/server.php` |
-| `MOODLE_TOKEN` | yes | Your Moodle web service token |
+| `MOODLE_TOKEN` | yes* | Your Moodle web service token |
+| `MOODLE_TOKEN_FILE` | yes* | Alternative to `MOODLE_TOKEN`: path of a file holding the token (Docker/TrueNAS secret). Set only one of the two |
 | `MOODLE_MCP_DOWNLOAD_DIR` | no | Default folder for course file downloads (default: `~/Downloads/moodle-mcp`) |
-| `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging. Unset by default, so nothing is written to disk |
+| `MOODLE_MCP_DEBUG_DIR` | no | Save the raw Moodle API responses there as JSON files, for debugging (tokens redacted). Unset by default, so nothing is written to disk |
+| `MOODLE_MCP_CACHE_DIR` | no | Cache for `read_course_file` / `view_course_page` (default: `~/.cache/moodle-mcp`) |
+| `MOODLE_MCP_CACHE_MAX_MB` | no | Cache size limit; least recently used files are evicted (default: `1024`) |
+| `MOODLE_MCP_TRANSPORT` | no | `stdio` (default) or `streamable-http` (alias `http`) |
+| `MOODLE_MCP_HOST` / `MOODLE_MCP_PORT` | no | HTTP bind address (default `127.0.0.1:8000`) |
+| `MOODLE_MCP_ALLOWED_HOSTS` | HTTP† | Comma-separated `Host` values accepted on `/mcp` (DNS rebinding protection), e.g. the tunnel's public hostname |
+| `MOODLE_MCP_ALLOWED_ORIGINS` | no | `Origin` values accepted on `/mcp` (default: `https://` + each allowed host) |
+| `MOODLE_MCP_STATELESS_HTTP` | no | `true` (default): no MCP sessions, so no "Session not found" after idle periods |
+| `MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN` | HTTP‡ | Cloudflare Access team domain, e.g. `myteam.cloudflareaccess.com` |
+| `MOODLE_MCP_CF_ACCESS_AUD` | HTTP‡ | Application Audience (AUD) tag of the Access application |
+| `MOODLE_MCP_CF_ACCESS_ALLOWED_EMAILS` | no | Only these identities (`email` claim) may call the server |
+| `MOODLE_MCP_CF_ACCESS_DISABLED` | no | `true` turns the Access JWT check off (local tests, or relying on the tunnel alone) |
+
+\* One of `MOODLE_TOKEN` / `MOODLE_TOKEN_FILE`. † Required when `MOODLE_MCP_HOST` is not loopback.
+‡ Required over HTTP unless `MOODLE_MCP_CF_ACCESS_DISABLED=true`.
 
 ## Course file downloads
 
@@ -130,7 +150,9 @@ Moodle mobile web service does).
 - Without `output_dir`, files go to `MOODLE_MCP_DOWNLOAD_DIR/<courseid>`
   (default `~/Downloads/moodle-mcp/<courseid>`).
 - Existing files are never overwritten. Downloads are streamed, limited to 250 MiB per file and checked against
-  Moodle's file size. Redirects and external file hosts are rejected. Tokens are never returned by these tools.
+  Moodle's file size. Redirects are followed only within the Moodle site; a redirect to another host
+  (e.g. an external object store) is refused, so the token never leaves your Moodle. Tokens are never
+  returned by these tools.
 - Only files exposed by the course contents API are downloaded: not external links, embedded page/forum
   attachments or video streams. Files deleted on Moodle are not deleted locally.
 
@@ -145,6 +167,138 @@ first and pass an `instanceid` when a course has several self-enrolment options.
 Moodle's course visibility, enrolment periods, capacity and key requirements still apply.
 Enrolment requests use POST, and keys are never logged or saved. If a request times out,
 check `get_my_courses` before retrying, because the enrolment may already have succeeded.
+
+## Connettore remoto (claude.ai)
+
+Oltre allo stdio per Claude Desktop, il server può girare in HTTP (Streamable HTTP su
+`/mcp`) come connettore personalizzato di claude.ai, ospitato sul NAS dietro Cloudflare
+Tunnel. Il percorso di una richiesta:
+
+```
+claude.ai ──► Cloudflare: [WAF, opzionale] ► Access + Managed OAuth ──► Tunnel ──► cloudflared (app TrueNAS)
+                                                                                     │
+                                       Moodle ◄── moodle-mcp (container, porta 8765) ◄┘
+```
+
+In HTTP:
+
+- `download_course_file`, `download_course_files` e `self_enrol_course` sono nascosti; i file
+  si leggono con `read_course_file` e `view_course_page`.
+- Ogni richiesta deve avere un JWT di Cloudflare Access valido (header
+  `Cf-Access-Jwt-Assertion`: firma, issuer, audience, scadenza); senza, il server risponde 401.
+  Si può disattivare con `MOODLE_MCP_CF_ACCESS_DISABLED=true`: allora chiunque raggiunga la
+  porta dalla LAN può usare il server col tuo token. Cloudflare indica di abilitare Managed
+  OAuth solo per server MCP che verificano il JWT.
+- Il server non parte se la configurazione è insicura (es. `MOODLE_URL` in `http://`).
+
+I passi seguono la documentazione attuale (dicembre 2026) di Cloudflare
+([Access self-hosted](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/),
+[Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/),
+[route del tunnel](https://developers.cloudflare.com/cloudflare-one/networks/routes/add-routes/),
+[WAF custom rules](https://developers.cloudflare.com/waf/custom-rules/)) e di Claude
+([connettori personalizzati](https://support.claude.com/en/articles/11175166-getting-started-with-custom-connectors-using-remote-mcp),
+[autenticazione](https://claude.com/docs/connectors/building/authentication),
+[IP di Anthropic](https://platform.claude.com/docs/en/api/ip-addresses)).
+Le etichette dei menu possono cambiare: in caso di dubbio fa fede la documentazione linkata.
+
+### 1. Applicazione Cloudflare Access (prima della route sul tunnel)
+
+Cloudflare consiglia di crearla prima della route: senza, l'hostname è pubblico.
+
+1. Zero Trust → **Access controls** → **Applications** → **Create new application** →
+   **Self-hosted and private**.
+2. **Add public hostname**: `<sottodominio>` sul tuo dominio, senza path (così Access copre
+   tutto l'hostname, compresi gli endpoint OAuth).
+3. **Access policies**: crea una policy *Allow* con regola *Include* → *Emails* →
+   `<tua-email>`. Scegli un identity provider (va bene il codice monouso via email).
+4. Crea l'applicazione, poi riaprila con **Edit**:
+   - copia l'**Application Audience (AUD) Tag** → `MOODLE_MCP_CF_ACCESS_AUD`;
+   - il team domain (`<team>.cloudflareaccess.com`, nelle impostazioni di Zero Trust) →
+     `MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN`.
+5. Sempre in **Edit** → **Advanced settings**: attiva **Managed OAuth** e in
+   **Allowed redirect URIs** aggiungi `https://claude.ai/api/mcp/auth_callback`
+   (lascia attiva la registrazione dinamica dei client, che claude.ai usa).
+   Durate consigliate da Cloudflare: *Access token lifetime* 5–15 minuti, *Grant session
+   duration* 1–2 settimane (quanto resti connesso prima di rifare il login). **Save**.
+
+### 2. Container su TrueNAS
+
+Segui i commenti in [`deploy/truenas-compose.yml`](deploy/truenas-compose.yml):
+
+1. Via SSH: crea le cartelle sul pool, clona il repository e scrivi il token in
+   `secrets/moodle_token` (proprietario `568:568`, cioè l'utente *apps*, permessi `400`).
+2. **Apps** → **Discover** → ⋮ → **Install via YAML**: nome `moodle-mcp`, incolla il file,
+   sostituisci i valori `<...>` (URL di Moodle, hostname, team domain, AUD, email) e salva.
+   TrueNAS costruisce l'immagine dal clone (`build:` + `pull_policy: build`).
+3. Il container gira come utente 568, con filesystem in sola lettura e nessuna capability;
+   scrive solo nella cartella `cache`. Il token non è nell'immagine né nei log.
+
+Aggiornare: `git pull` nella cartella del clone, poi riavvia l'app.
+
+### 3. Route sul tunnel esistente
+
+1. Dashboard Cloudflare → **Networking** → **Tunnels** → il tuo tunnel → **Routes** →
+   **Add route** → **Published application** (nella vecchia interfaccia: *Public Hostname*).
+2. Stesso `<sottodominio>` e dominio dell'applicazione Access; **Service URL**
+   `http://<IP-NAS>:8765`. Non impostare un *HTTP Host Header* diverso, oppure aggiungilo a
+   `MOODLE_MCP_ALLOWED_HOSTS`.
+3. Prova: apri `https://<sottodominio>/healthz` nel browser. Dopo il login di Access deve
+   comparire `ok`; da una finestra anonima, senza login, non deve arrivare al server.
+
+### 4. (Opzionale) Regola WAF sugli IP di Anthropic
+
+Security → **Security rules** → **Create rule** → **Custom rules**, azione **Block**,
+espressione (editor in modalità testo):
+
+```
+(http.host eq "<sottodominio>" and http.request.uri.path in {"/mcp" "/mcp/"}
+ and not ip.src in {160.79.104.0/21 153.61.208.0/20})
+```
+
+- Gli intervalli sono quelli che la [pagina ufficiale](https://platform.claude.com/docs/en/api/ip-addresses)
+  indica per le connessioni in uscita di Anthropic (i connettori arrivano da
+  `160.79.104.0/21` o da `153.61.216.0/21`, che sta dentro `153.61.208.0/20`).
+  Con il solo `160.79.104.0/21` claude.ai verrebbe bloccato a intermittenza. Ricontrolla la
+  pagina ogni tanto.
+- La regola copre solo `/mcp`: il login nel tuo browser e gli endpoint OAuth di Access
+  (`/.well-known/...`, autorizzazione, token) restano raggiungibili. La documentazione di Claude
+  avverte che un WAF davanti all'authorization server può rompere il collegamento.
+- Con la regola attiva, MCP Inspector dal tuo PC verso l'URL pubblico viene bloccato: è atteso.
+- Il piano Free ha 5 custom rules.
+
+### 5. Connettore personalizzato su claude.ai
+
+1. Vai su <https://claude.ai/customize/connectors> → **+ Add** → **Add custom connector**.
+2. URL: `https://<sottodominio>/mcp` → **Continue**, controlla il nome.
+3. Metodo di accesso: **OAuth** → **Automatic registration (DCR)**.
+4. Connetti: si apre il login di Cloudflare Access; entra con `<tua-email>`.
+5. In chat: **+** → **Connectors** e attiva *moodle-mcp*. Il connettore è disponibile anche
+   in Claude Desktop e nell'app mobile (le chiamate partono sempre dal cloud di Anthropic).
+
+Per cambiare URL o metodo di accesso va rimosso e aggiunto di nuovo. Sul piano Free si può
+avere un solo connettore personalizzato.
+
+### Problemi comuni
+
+| Sintomo (log del container) | Causa |
+| --- | --- |
+| `Rejected ... missing Cf-Access-Jwt-Assertion` | La richiesta non è passata da Access (route senza applicazione, accesso dalla LAN) |
+| `invalid Cf-Access-Jwt-Assertion (InvalidAudienceError)` | `MOODLE_MCP_CF_ACCESS_AUD` non corrisponde all'applicazione |
+| `invalid Cf-Access-Jwt-Assertion (InvalidIssuerError)` | `MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN` sbagliato |
+| `identity not in MOODLE_MCP_CF_ACCESS_ALLOWED_EMAILS` (403) | Email diversa da quella in lista |
+| `Invalid Host header` (421) | Hostname mancante in `MOODLE_MCP_ALLOWED_HOSTS` |
+| claude.ai non completa il collegamento | Redirect URI mancante in Managed OAuth, regola WAF troppo ampia, o URL inserito diverso da `https://<sottodominio>/mcp` |
+
+### Prova in locale con MCP Inspector
+
+Senza tunnel, con la verifica del JWT disattivata esplicitamente:
+
+```sh
+MOODLE_MCP_TRANSPORT=http MOODLE_MCP_CF_ACCESS_DISABLED=true uv run moodle-mcp
+npx @modelcontextprotocol/inspector   # Transport: Streamable HTTP, URL: http://localhost:8000/mcp
+```
+
+Su Windows (PowerShell): `$env:MOODLE_MCP_TRANSPORT="http"; $env:MOODLE_MCP_CF_ACCESS_DISABLED="true"; uv run moodle-mcp`.
 
 ## Development
 

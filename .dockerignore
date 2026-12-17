@@ -1,0 +1,26 @@
+# Build context: only what the image needs. Secrets never enter the context.
+.git/
+.github/
+.claude/
+.venv/
+.uv-cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Local credentials and data
+.env
+.env.*
+*.token
+secrets/
+debug/
+downloads/
+
+# Not needed at run time
+tests/
+deploy/
+main.py
+.python-version

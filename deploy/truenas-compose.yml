@@ -1,0 +1,60 @@
+# moodle-mcp su TrueNAS — Apps → Discover → ⋮ → Install via YAML
+#
+# Server MCP remoto per claude.ai (Streamable HTTP su /mcp), dietro Cloudflare
+# Tunnel + Access. Istruzioni complete: README.md, sezione "Connettore remoto".
+#
+# Prima di installare (via SSH, come root o admin):
+#   1. Cartelle sul tuo pool (adatta /mnt/tank):
+#        mkdir -p /mnt/tank/apps/moodle-mcp/{src,cache,secrets}
+#        git clone https://github.com/federoRE/moodle-mcp.git /mnt/tank/apps/moodle-mcp/src
+#   2. Token Moodle in un file leggibile solo dall'utente apps (568). read -rs
+#      lo chiede senza mostrarlo e senza lasciarlo nella history della shell:
+#        read -rs TOKEN && printf '%s' "$TOKEN" > /mnt/tank/apps/moodle-mcp/secrets/moodle_token && unset TOKEN
+#        chown -R 568:568 /mnt/tank/apps/moodle-mcp/cache /mnt/tank/apps/moodle-mcp/secrets
+#        chmod 700 /mnt/tank/apps/moodle-mcp/secrets
+#        chmod 400 /mnt/tank/apps/moodle-mcp/secrets/moodle_token
+#   3. Sostituisci tutti i valori <...> qui sotto, poi incolla il file nell'editor.
+#
+# Aggiornare: cd /mnt/tank/apps/moodle-mcp/src && git pull, poi riavvia l'app
+# (pull_policy: build ricostruisce l'immagine a ogni avvio, usando la cache).
+
+services:
+  moodle-mcp:
+    build:
+      context: /mnt/tank/apps/moodle-mcp/src
+    image: moodle-mcp:local
+    pull_policy: build
+    # In alternativa, con un'immagine pubblicata su GHCR (NAS autenticato con
+    # `docker login ghcr.io`), togli build/pull_policy e usa:
+    # image: ghcr.io/federore/moodle-mcp:<versione>
+    restart: unless-stopped
+    user: "568:568"
+    # Hardening: scrive solo nella cache, niente capability né escalation.
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    ports:
+      # Porta del NAS su cui cloudflared raggiunge il server (http://<IP-NAS>:8765).
+      - "8765:8000"
+    environment:
+      TZ: Europe/Rome
+      MOODLE_URL: https://<il-tuo-moodle>/webservice/rest/server.php
+      MOODLE_TOKEN_FILE: /run/secrets/moodle_token
+      # Hostname pubblico del tunnel (controllo Host, protezione DNS rebinding).
+      MOODLE_MCP_ALLOWED_HOSTS: <sottodominio.tuodominio.it>
+      # Cloudflare Access: verifica del JWT su ogni richiesta (consigliato).
+      MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN: <team>.cloudflareaccess.com
+      MOODLE_MCP_CF_ACCESS_AUD: <Application Audience (AUD) tag>
+      MOODLE_MCP_CF_ACCESS_ALLOWED_EMAILS: <tua-email>
+      # Per affidarti solo al tunnel, al posto delle tre righe sopra (sconsigliato:
+      # chiunque raggiunga la porta 8765 dalla LAN userebbe il tuo token Moodle):
+      # MOODLE_MCP_CF_ACCESS_DISABLED: "true"
+      MOODLE_MCP_CACHE_MAX_MB: "1024"
+    volumes:
+      - /mnt/tank/apps/moodle-mcp/cache:/data/cache
+      - /mnt/tank/apps/moodle-mcp/secrets/moodle_token:/run/secrets/moodle_token:ro

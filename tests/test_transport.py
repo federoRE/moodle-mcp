@@ -1,10 +1,12 @@
+import contextlib
+import dataclasses
 import json
 import unittest
 from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
-from moodle_mcp import server, transport
+from moodle_mcp import access, moodle, server, transport
 
 ACCEPT = {"Accept": "application/json, text/event-stream",
           "Content-Type": "application/json"}
@@ -13,9 +15,21 @@ INITIALIZE = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
     "clientInfo": {"name": "test", "version": "1"}}}
 
 
-def env(values):
-    """Patch transport.getenv so a local .env file cannot leak into the test."""
-    return patch.object(transport, "getenv", lambda key, default=None: values.get(key, default))
+ACCESS_ENV = {"MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN": "team.cloudflareaccess.com",
+              "MOODLE_MCP_CF_ACCESS_AUD": "aud-tag"}
+
+
+@contextlib.contextmanager
+def env(values, with_access=True):
+    """Patch getenv for transport and access, so a local .env cannot leak in.
+
+    Valid Cloudflare Access settings are included unless ``with_access`` is
+    False or ``values`` overrides them.
+    """
+    merged = {**(ACCESS_ENV if with_access else {}), **values}
+    lookup = lambda key, default=None: merged.get(key, default)  # noqa: E731
+    with patch.object(transport, "getenv", lookup), patch.object(access, "getenv", lookup):
+        yield
 
 
 def rpc_result(response):
@@ -76,6 +90,11 @@ class TransportConfigTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(moodle, "check_configuration", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_stdio_runs_unchanged(self):
         with env({}), patch.object(server.mcp, "run") as run, \
                 patch.object(transport, "run_http") as run_http:
@@ -85,10 +104,42 @@ class MainTests(unittest.TestCase):
 
     def test_http_runs_uvicorn_app(self):
         with env({"MOODLE_MCP_TRANSPORT": "http"}), patch.object(server.mcp, "run") as run, \
-                patch.object(transport, "run_http") as run_http:
+                patch.object(transport, "run_http") as run_http, \
+                patch.object(server, "hide_tools_for_http") as hide:
             server.main()
         run.assert_not_called()
         run_http.assert_called_once()
+        hide.assert_called_once_with(server.mcp)
+
+    def test_stdio_keeps_local_tools(self):
+        with env({}), patch.object(server.mcp, "run"), \
+                patch.object(server, "hide_tools_for_http") as hide:
+            server.main()
+        hide.assert_not_called()
+
+    def test_http_refuses_bad_moodle_configuration(self):
+        with env({"MOODLE_MCP_TRANSPORT": "http"}), \
+                patch.object(moodle, "check_configuration", return_value=["MOODLE_URL must use https"]), \
+                patch.object(transport, "run_http") as run_http, self.assertRaises(SystemExit):
+            server.main()
+        run_http.assert_not_called()
+
+    def test_stdio_only_warns_on_bad_moodle_configuration(self):
+        with env({}), patch.object(moodle, "check_configuration", return_value=["MOODLE_URL is not set"]), \
+                patch.object(server.mcp, "run") as run:
+            server.main()
+        run.assert_called_once_with()
+
+    def test_disabled_access_on_public_bind_warns(self):
+        values = {"MOODLE_MCP_TRANSPORT": "http", "MOODLE_MCP_HOST": "0.0.0.0",
+                  "MOODLE_MCP_ALLOWED_HOSTS": "moodle.example.com",
+                  "MOODLE_MCP_CF_ACCESS_DISABLED": "true"}
+        with env(values, with_access=False), patch.object(transport, "run_http") as run_http, \
+                patch.object(server, "hide_tools_for_http"), \
+                self.assertLogs("moodle-mcp", level="WARNING") as logs:
+            server.main()
+        run_http.assert_called_once()
+        self.assertIn("anyone who can reach this port", "\n".join(logs.output))
 
     def test_bad_config_exits(self):
         with env({"MOODLE_MCP_TRANSPORT": "carrier-pigeon"}), \
@@ -102,6 +153,8 @@ class HttpAppTests(unittest.TestCase):
     def setUp(self):
         with env({"MOODLE_MCP_HOST": "0.0.0.0", "MOODLE_MCP_ALLOWED_HOSTS": "moodle.example.com"}):
             config = transport.resolve_http_config()
+        # Host/Origin checks only: the Access gate has its own tests (test_access.py).
+        config = dataclasses.replace(config, cf_access=None)
         self.client = TestClient(transport.build_http_app(server.mcp, config),
                                  base_url="https://moodle.example.com")
         self.client.__enter__()
