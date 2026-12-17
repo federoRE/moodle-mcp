@@ -168,160 +168,159 @@ Moodle's course visibility, enrolment periods, capacity and key requirements sti
 Enrolment requests use POST, and keys are never logged or saved. If a request times out,
 check `get_my_courses` before retrying, because the enrolment may already have succeeded.
 
-## Connettore remoto (claude.ai)
+## Remote connector (claude.ai)
 
-Oltre allo stdio per Claude Desktop, il server può girare in HTTP (Streamable HTTP su
-`/mcp`) come connettore personalizzato di claude.ai, ospitato sul NAS dietro Cloudflare
-Tunnel. Il percorso di una richiesta:
+Besides stdio for Claude Desktop, the server can run over HTTP (Streamable HTTP on `/mcp`)
+as a claude.ai custom connector, self-hosted (for example on a NAS) behind Cloudflare
+Tunnel. The path of a request:
 
 ```
-claude.ai ──► Cloudflare: [WAF, opzionale] ► Access + Managed OAuth ──► Tunnel ──► cloudflared (app TrueNAS)
+claude.ai ──► Cloudflare: [WAF, optional] ► Access + Managed OAuth ──► Tunnel ──► cloudflared (TrueNAS app)
                                                                                      │
-                                       Moodle ◄── moodle-mcp (container, porta 8765) ◄┘
+                                          Moodle ◄── moodle-mcp (container, port 8765) ◄┘
 ```
 
-In HTTP:
+Over HTTP:
 
-- `download_course_file`, `download_course_files` e `self_enrol_course` sono nascosti; i file
-  si leggono con `read_course_file` e `view_course_page`.
-- Ogni richiesta deve avere un JWT di Cloudflare Access valido (header
-  `Cf-Access-Jwt-Assertion`: firma, issuer, audience, scadenza); senza, il server risponde 401.
-  Si può disattivare con `MOODLE_MCP_CF_ACCESS_DISABLED=true`: allora chiunque raggiunga la
-  porta dalla LAN può usare il server col tuo token. Cloudflare indica di abilitare Managed
-  OAuth solo per server MCP che verificano il JWT.
-- Il server non parte se la configurazione è insicura (es. `MOODLE_URL` in `http://`).
+- `download_course_file`, `download_course_files` and `self_enrol_course` are hidden; files
+  are read with `read_course_file` and `view_course_page`.
+- Every request must carry a valid Cloudflare Access JWT (header `Cf-Access-Jwt-Assertion`:
+  signature, issuer, audience, expiry); without one the server answers 401. The check can
+  be turned off with `MOODLE_MCP_CF_ACCESS_DISABLED=true`, but then anyone who can reach the
+  port on your LAN can use the server with your token. Cloudflare advises enabling Managed
+  OAuth only for MCP servers that validate the JWT.
+- The server refuses to start with an insecure configuration (e.g. an `http://` `MOODLE_URL`).
 
-I passi seguono la documentazione attuale (dicembre 2026) di Cloudflare
-([Access self-hosted](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/),
+The steps follow the current (December 2026) documentation of Cloudflare
+([self-hosted Access apps](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/self-hosted-public-app/),
 [Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/),
-[route del tunnel](https://developers.cloudflare.com/cloudflare-one/networks/routes/add-routes/),
-[WAF custom rules](https://developers.cloudflare.com/waf/custom-rules/)) e di Claude
-([connettori personalizzati](https://support.claude.com/en/articles/11175166-getting-started-with-custom-connectors-using-remote-mcp),
-[autenticazione](https://claude.com/docs/connectors/building/authentication),
-[IP di Anthropic](https://platform.claude.com/docs/en/api/ip-addresses)).
-Le etichette dei menu possono cambiare: in caso di dubbio fa fede la documentazione linkata.
+[tunnel routes](https://developers.cloudflare.com/cloudflare-one/networks/routes/add-routes/),
+[WAF custom rules](https://developers.cloudflare.com/waf/custom-rules/)) and Claude
+([custom connectors](https://support.claude.com/en/articles/11175166-getting-started-with-custom-connectors-using-remote-mcp),
+[authentication](https://claude.com/docs/connectors/building/authentication),
+[Anthropic IP addresses](https://platform.claude.com/docs/en/api/ip-addresses)).
+Menu labels may change: when in doubt, the linked documentation wins.
 
-### 1. Applicazione Cloudflare Access (prima della route sul tunnel)
+### 1. Cloudflare Access application (before the tunnel route)
 
-Cloudflare consiglia di crearla prima della route: senza, l'hostname è pubblico.
+Cloudflare recommends creating it before the route: until then the hostname is public.
 
 1. Zero Trust → **Access controls** → **Applications** → **Create new application** →
    **Self-hosted and private**.
-2. **Add public hostname**: `<sottodominio>` sul tuo dominio, senza path (così Access copre
-   tutto l'hostname, compresi gli endpoint OAuth).
-3. **Access policies**: crea una policy *Allow* con regola *Include* → *Emails* →
-   `<tua-email>`. Scegli un identity provider (va bene il codice monouso via email).
-4. Crea l'applicazione, poi riaprila con **Edit**:
-   - copia l'**Application Audience (AUD) Tag** → `MOODLE_MCP_CF_ACCESS_AUD`;
-   - il team domain (`<team>.cloudflareaccess.com`, nelle impostazioni di Zero Trust) →
+2. **Add public hostname**: `<your-subdomain>` on your domain, with no path (so Access
+   covers the whole hostname, OAuth endpoints included).
+3. **Access policies**: create an *Allow* policy with an *Include* → *Emails* →
+   `<your-email>` rule. Pick an identity provider (the one-time PIN by email is fine).
+4. Create the application, then open it again with **Edit**:
+   - copy the **Application Audience (AUD) Tag** → `MOODLE_MCP_CF_ACCESS_AUD`;
+   - the team domain (`<team>.cloudflareaccess.com`, in the Zero Trust settings) →
      `MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN`.
-5. Sempre in **Edit** → **Advanced settings**: attiva **Managed OAuth** e in
-   **Allowed redirect URIs** aggiungi `https://claude.ai/api/mcp/auth_callback`
-   (lascia attiva la registrazione dinamica dei client, che claude.ai usa).
-   Durate consigliate da Cloudflare: *Access token lifetime* 5–15 minuti, *Grant session
-   duration* 1–2 settimane (quanto resti connesso prima di rifare il login). **Save**.
+5. Still in **Edit** → **Advanced settings**: turn on **Managed OAuth** and add
+   `https://claude.ai/api/mcp/auth_callback` to **Allowed redirect URIs** (keep dynamic
+   client registration on: claude.ai uses it). Lifetimes recommended by Cloudflare:
+   *Access token lifetime* 5–15 minutes, *Grant session duration* 1–2 weeks (how long you
+   stay connected before logging in again). **Save**.
 
-### 2. Container su TrueNAS
+### 2. Container on TrueNAS
 
-Parti dal file di esempio [`deploy/truenas-compose.example.yml`](deploy/truenas-compose.example.yml)
-(non funziona così com'è: i passi sono nei commenti in testa al file):
+Start from the example file [`deploy/truenas-compose.example.yml`](deploy/truenas-compose.example.yml)
+(it does not work as is: the steps are in the comments at the top of the file):
 
-1. Copialo e sostituisci tutti i segnaposto `<...>`: cartella sul pool, host di Moodle,
-   hostname pubblico, team domain, AUD tag, email.
-2. Via SSH: crea le cartelle sul pool e scrivi il token in `secrets/moodle_token`
-   (proprietario `568:568`, cioè l'utente *apps*, permessi `400`).
-3. **Apps** → **Discover** → ⋮ → **Install via YAML**: nome `moodle-mcp`, incolla il file
-   compilato e salva.
-   L'immagine è `ghcr.io/federore/moodle-mcp:<versione>`, pubblicata dalla CI (vedi
-   [Rilascio](#rilascio)); nel file c'è anche l'alternativa che la costruisce sul NAS da un clone.
-4. Il container gira come utente 568, con filesystem in sola lettura e nessuna capability;
-   scrive solo nella cartella `cache`. Il token non è nell'immagine né nei log.
+1. Copy it and replace every `<...>` placeholder: pool folder, Moodle host, public
+   hostname, team domain, AUD tag, email.
+2. Over SSH: create the folders on the pool and write the token to `secrets/moodle_token`
+   (owner `568:568`, i.e. the *apps* user, mode `400`).
+3. **Apps** → **Discover** → ⋮ → **Install via YAML**: name `moodle-mcp`, paste the
+   filled-in file and save. The image is `ghcr.io/federore/moodle-mcp:<version>`, published
+   by CI (see [Releases](#releases)); the file also shows the alternative that builds it on
+   the NAS from a clone.
+4. The container runs as user 568, with a read-only filesystem and no capabilities; it only
+   writes to the `cache` folder. The token is neither in the image nor in the logs.
 
-Aggiornare: cambia la versione dell'immagine nella configurazione dell'app (**Edit**) e salva.
+To update: change the image version in the app configuration (**Edit**) and save.
 
-### 3. Route sul tunnel esistente
+### 3. Route on the existing tunnel
 
-1. Dashboard Cloudflare → **Networking** → **Tunnels** → il tuo tunnel → **Routes** →
-   **Add route** → **Published application** (nella vecchia interfaccia: *Public Hostname*).
-2. Stesso `<sottodominio>` e dominio dell'applicazione Access; **Service URL**
-   `http://<IP-NAS>:8765`. Non impostare un *HTTP Host Header* diverso, oppure aggiungilo a
+1. Cloudflare dashboard → **Networking** → **Tunnels** → your tunnel → **Routes** →
+   **Add route** → **Published application** (*Public Hostname* in the older UI).
+2. Same `<your-subdomain>` and domain as the Access application; **Service URL**
+   `http://<NAS-IP>:8765`. Do not set a different *HTTP Host Header*, or add it to
    `MOODLE_MCP_ALLOWED_HOSTS`.
-3. Prova: apri `https://<sottodominio>/healthz` nel browser. Dopo il login di Access deve
-   comparire `ok`; da una finestra anonima, senza login, non deve arrivare al server.
+3. Test: open `https://<your-subdomain>/healthz` in a browser. After the Access login it
+   must show `ok`; from a private window, without logging in, it must not reach the server.
 
-### 4. (Opzionale) Regola WAF sugli IP di Anthropic
+### 4. (Optional) WAF rule for Anthropic's IP ranges
 
-Security → **Security rules** → **Create rule** → **Custom rules**, azione **Block**,
-espressione (editor in modalità testo):
+Security → **Security rules** → **Create rule** → **Custom rules**, action **Block**,
+expression (text editor mode):
 
 ```
-(http.host eq "<sottodominio>" and http.request.uri.path in {"/mcp" "/mcp/"}
+(http.host eq "<your-subdomain>" and http.request.uri.path in {"/mcp" "/mcp/"}
  and not ip.src in {160.79.104.0/21 153.61.208.0/20})
 ```
 
-- Gli intervalli sono quelli che la [pagina ufficiale](https://platform.claude.com/docs/en/api/ip-addresses)
-  indica per le connessioni in uscita di Anthropic (i connettori arrivano da
-  `160.79.104.0/21` o da `153.61.216.0/21`, che sta dentro `153.61.208.0/20`).
-  Con il solo `160.79.104.0/21` claude.ai verrebbe bloccato a intermittenza. Ricontrolla la
-  pagina ogni tanto.
-- La regola copre solo `/mcp`: il login nel tuo browser e gli endpoint OAuth di Access
-  (`/.well-known/...`, autorizzazione, token) restano raggiungibili. La documentazione di Claude
-  avverte che un WAF davanti all'authorization server può rompere il collegamento.
-- Con la regola attiva, MCP Inspector dal tuo PC verso l'URL pubblico viene bloccato: è atteso.
-- Il piano Free ha 5 custom rules.
+- These are the ranges the [official page](https://platform.claude.com/docs/en/api/ip-addresses)
+  lists for Anthropic's outbound connections (connectors come from `160.79.104.0/21` or
+  `153.61.216.0/21`, which is inside `153.61.208.0/20`). With `160.79.104.0/21` alone,
+  claude.ai would be blocked intermittently. Check the page again from time to time.
+- The rule only covers `/mcp`: the login in your browser and the Access OAuth endpoints
+  (`/.well-known/...`, authorization, token) stay reachable. Claude's documentation warns
+  that a WAF in front of the authorization server can break the connection.
+- With the rule on, MCP Inspector on your PC is blocked from the public URL: that is expected.
+- The Free plan includes 5 custom rules.
 
-### 5. Connettore personalizzato su claude.ai
+### 5. Custom connector on claude.ai
 
-1. Vai su <https://claude.ai/customize/connectors> → **+ Add** → **Add custom connector**.
-2. URL: `https://<sottodominio>/mcp` → **Continue**, controlla il nome.
-3. Metodo di accesso: **OAuth** → **Automatic registration (DCR)**.
-4. Connetti: si apre il login di Cloudflare Access; entra con `<tua-email>`.
-5. In chat: **+** → **Connectors** e attiva *moodle-mcp*. Il connettore è disponibile anche
-   in Claude Desktop e nell'app mobile (le chiamate partono sempre dal cloud di Anthropic).
+1. Go to <https://claude.ai/customize/connectors> → **+ Add** → **Add custom connector**.
+2. URL: `https://<your-subdomain>/mcp` → **Continue**, check the name.
+3. Sign-in method: **OAuth** → **Automatic registration (DCR)**.
+4. Connect: the Cloudflare Access login opens; sign in with `<your-email>`.
+5. In a chat: **+** → **Connectors** and turn on *moodle-mcp*. The connector is also
+   available in Claude Desktop and the mobile apps (calls always come from Anthropic's cloud).
 
-Per cambiare URL o metodo di accesso va rimosso e aggiunto di nuovo. Sul piano Free si può
-avere un solo connettore personalizzato.
+To change the URL or sign-in method, remove the connector and add it again. The Free plan
+allows one custom connector.
 
-### Problemi comuni
+### Troubleshooting
 
-| Sintomo (log del container) | Causa |
+| Symptom (container log) | Cause |
 | --- | --- |
-| `Rejected ... missing Cf-Access-Jwt-Assertion` | La richiesta non è passata da Access (route senza applicazione, accesso dalla LAN) |
-| `invalid Cf-Access-Jwt-Assertion (InvalidAudienceError)` | `MOODLE_MCP_CF_ACCESS_AUD` non corrisponde all'applicazione |
-| `invalid Cf-Access-Jwt-Assertion (InvalidIssuerError)` | `MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN` sbagliato |
-| `identity not in MOODLE_MCP_CF_ACCESS_ALLOWED_EMAILS` (403) | Email diversa da quella in lista |
-| `Invalid Host header` (421) | Hostname mancante in `MOODLE_MCP_ALLOWED_HOSTS` |
-| claude.ai non completa il collegamento | Redirect URI mancante in Managed OAuth, regola WAF troppo ampia, o URL inserito diverso da `https://<sottodominio>/mcp` |
+| `Rejected ... missing Cf-Access-Jwt-Assertion` | The request did not go through Access (route without an application, access from the LAN) |
+| `invalid Cf-Access-Jwt-Assertion (InvalidAudienceError)` | `MOODLE_MCP_CF_ACCESS_AUD` does not match the application |
+| `invalid Cf-Access-Jwt-Assertion (InvalidIssuerError)` | Wrong `MOODLE_MCP_CF_ACCESS_TEAM_DOMAIN` |
+| `identity not in MOODLE_MCP_CF_ACCESS_ALLOWED_EMAILS` (403) | Signed in with an email that is not in the list |
+| `Invalid Host header` (421) | Hostname missing from `MOODLE_MCP_ALLOWED_HOSTS` |
+| claude.ai does not finish connecting | Redirect URI missing in Managed OAuth, WAF rule too broad, or a URL other than `https://<your-subdomain>/mcp` |
 
-### Prova in locale con MCP Inspector
+### Local test with MCP Inspector
 
-Senza tunnel, con la verifica del JWT disattivata esplicitamente:
+Without the tunnel, with JWT verification explicitly turned off:
 
 ```sh
 MOODLE_MCP_TRANSPORT=http MOODLE_MCP_CF_ACCESS_DISABLED=true uv run moodle-mcp
 npx @modelcontextprotocol/inspector   # Transport: Streamable HTTP, URL: http://localhost:8000/mcp
 ```
 
-Su Windows (PowerShell): `$env:MOODLE_MCP_TRANSPORT="http"; $env:MOODLE_MCP_CF_ACCESS_DISABLED="true"; uv run moodle-mcp`.
+On Windows (PowerShell): `$env:MOODLE_MCP_TRANSPORT="http"; $env:MOODLE_MCP_CF_ACCESS_DISABLED="true"; uv run moodle-mcp`.
 
-## Rilascio
+## Releases
 
-Il workflow [`.github/workflows/docker.yml`](.github/workflows/docker.yml) esegue i test
-(Python 3.10 e 3.12) a ogni push e pull request e, solo se passano, pubblica l'immagine
-`ghcr.io/federore/moodle-mcp`. La versione è quella di `version` in `pyproject.toml`:
+The [`.github/workflows/docker.yml`](.github/workflows/docker.yml) workflow runs the tests
+(Python 3.10 and 3.12) on every push and pull request and, only if they pass, publishes the
+`ghcr.io/federore/moodle-mcp` image. The version is `version` in `pyproject.toml`:
 
-| Push | Cosa pubblica |
+| Push | What it publishes |
 | --- | --- |
-| `main` | `:latest`; se il tag `v<version>` non esiste ancora: tag, Release, `:X.Y.Z` e `:X.Y` |
-| altro branch con versione beta (`X.Y.Z-beta.N`) nuova | tag, pre-release e `:X.Y.Z-beta.N` |
-| altro branch con versione stabile, pull request | solo test |
-| tag `vX.Y.Z` creato a mano | `:X.Y.Z` (e Release, se manca) |
+| `main` | `:latest`; if tag `v<version>` does not exist yet: tag, Release, `:X.Y.Z` and `:X.Y` |
+| other branch with a new beta version (`X.Y.Z-beta.N`) | tag, pre-release and `:X.Y.Z-beta.N` |
+| other branch with a stable version, pull request | tests only |
+| manually created tag `vX.Y.Z` | `:X.Y.Z` (and the Release, if missing) |
 
-Per rilasciare: alza `version` in `pyproject.toml`, esegui `uv lock` e fai merge su `main`.
-I tag esistenti non vengono mai spostati. L'immagine non contiene credenziali; al primo
-rilascio controlla la visibilità del package su GitHub (profilo → **Packages** →
-`moodle-mcp` → **Package settings**): se è privato, il NAS deve fare `docker login ghcr.io`.
-Dependabot propone ogni settimana gli aggiornamenti di Actions, dipendenze Python e immagine base.
+To release: bump `version` in `pyproject.toml`, run `uv lock` and merge into `main`.
+Existing tags are never moved. The image contains no credentials; after the first release,
+check the package visibility on GitHub (profile → **Packages** → `moodle-mcp` →
+**Package settings**): if it is private, the NAS needs `docker login ghcr.io`.
+Dependabot proposes weekly updates for Actions, Python dependencies and the base image.
 
 ## Development
 

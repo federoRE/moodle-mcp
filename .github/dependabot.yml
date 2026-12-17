@@ -1,8 +1,7 @@
-# Aggiornamenti automatici delle dipendenze: PR settimanali per le GitHub
-# Actions (pinnate a SHA nel workflow), i pacchetti Python (uv.lock) e
-# l'immagine base del Dockerfile. Gli aggiornamenti minori e patch dello stesso
-# ecosistema arrivano raggruppati in una sola PR; le versioni maggiori restano
-# in PR separate, perché possono richiedere modifiche al codice.
+# Automatic dependency updates: weekly PRs for GitHub Actions (pinned to SHAs
+# in the workflow), Python packages (uv.lock) and the Dockerfile base image.
+# Minor and patch updates of the same ecosystem are grouped into a single PR;
+# major versions get their own PRs, since they may need code changes.
 version: 2
 updates:
   - package-ecosystem: github-actions

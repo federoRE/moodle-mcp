@@ -78,9 +78,9 @@ class ExtractionTests(ReaderCase):
 
     def test_text_encodings(self):
         cases = {"utf8.py": "x = 'è'\r\n".encode("utf-8"),
-                 "bom.txt": "﻿ciao è".encode("utf-8"),
+                 "bom.txt": "﻿hello è".encode("utf-8"),
                  "legacy.c": "/* caffè */".encode("cp1252"),
-                 "wide.txt": "ciao è".encode("utf-16")}
+                 "wide.txt": "hello è".encode("utf-16")}
         for name, data in cases.items():
             with self.subTest(name=name):
                 (text,) = reader.extract_text(self.write(name, data))
