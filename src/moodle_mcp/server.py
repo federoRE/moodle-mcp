@@ -1,9 +1,14 @@
+import sys
+
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse
 
 from . import api
 from . import enrolment
 from . import downloads
+from . import transport
 from .logger import logger
 
 mcp = MCPServer("moodle-mcp", dependencies=["glom", "requests"])
@@ -230,6 +235,32 @@ def create_implementation_plan(assignid: int) -> api.ImplementationPlan:
     return api.create_implementation_plan(assignid)
 
 
+@mcp.custom_route(transport.HEALTH_PATH, methods=["GET"])
+async def healthz(_request: Request) -> PlainTextResponse:
+    """Liveness probe, served only by the HTTP transport."""
+    return PlainTextResponse("ok")
+
+
 def main():
-    logger.info("Starting moodle-mcp server")
-    mcp.run()
+    try:
+        selected = transport.resolve_transport()
+        if selected == transport.HTTP:
+            http_config = transport.resolve_http_config()
+        else:
+            http_config = None
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)
+
+    if http_config is None:
+        logger.info("Starting moodle-mcp server")
+        mcp.run()
+        return
+
+    logger.info(
+        "Starting moodle-mcp server over Streamable HTTP%s on %s:%d%s, allowed hosts: %s",
+        " (stateless)" if http_config.stateless else "",
+        http_config.host, http_config.port, transport.MCP_PATH,
+        ", ".join(http_config.allowed_hosts),
+    )
+    transport.run_http(mcp, http_config)
