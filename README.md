@@ -223,15 +223,18 @@ Cloudflare consiglia di crearla prima della route: senza, l'hostname è pubblico
 
 ### 2. Container su TrueNAS
 
-Segui i commenti in [`deploy/truenas-compose.yml`](deploy/truenas-compose.yml):
+Parti dal file di esempio [`deploy/truenas-compose.example.yml`](deploy/truenas-compose.example.yml)
+(non funziona così com'è: i passi sono nei commenti in testa al file):
 
-1. Via SSH: crea le cartelle sul pool e scrivi il token in `secrets/moodle_token`
+1. Copialo e sostituisci tutti i segnaposto `<...>`: cartella sul pool, host di Moodle,
+   hostname pubblico, team domain, AUD tag, email.
+2. Via SSH: crea le cartelle sul pool e scrivi il token in `secrets/moodle_token`
    (proprietario `568:568`, cioè l'utente *apps*, permessi `400`).
-2. **Apps** → **Discover** → ⋮ → **Install via YAML**: nome `moodle-mcp`, incolla il file,
-   sostituisci i valori `<...>` (URL di Moodle, hostname, team domain, AUD, email) e salva.
+3. **Apps** → **Discover** → ⋮ → **Install via YAML**: nome `moodle-mcp`, incolla il file
+   compilato e salva.
    L'immagine è `ghcr.io/federore/moodle-mcp:<versione>`, pubblicata dalla CI (vedi
    [Rilascio](#rilascio)); nel file c'è anche l'alternativa che la costruisce sul NAS da un clone.
-3. Il container gira come utente 568, con filesystem in sola lettura e nessuna capability;
+4. Il container gira come utente 568, con filesystem in sola lettura e nessuna capability;
    scrive solo nella cartella `cache`. Il token non è nell'immagine né nei log.
 
 Aggiornare: cambia la versione dell'immagine nella configurazione dell'app (**Edit**) e salva.
